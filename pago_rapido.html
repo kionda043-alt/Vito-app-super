@@ -11,8 +11,11 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
 
-<!-- ===== Única dependencia externa: QuaggaJS (lector de códigos de barras) ===== -->
+<!-- ===== Dependencias externas ===== -->
+<!-- QuaggaJS: lector de códigos de barras -->
 <script src="https://cdnjs.cloudflare.com/ajax/libs/quagga/0.12.1/quagga.min.js"></script>
+<!-- Tesseract.js: OCR para leer el precio de la etiqueta de góndola -->
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
 
 <style>
   /* ===================== BASE ===================== */
@@ -216,6 +219,21 @@
   }
   .cam-error.show { display: block; }
 
+  /* Capa de carga del OCR (mientras lee el precio) */
+  .ocr-loading {
+    position: absolute; inset: 0; z-index: 30;
+    background: rgba(5,5,5,0.82); backdrop-filter: blur(2px);
+    display: none; flex-direction: column; align-items: center; justify-content: center; gap: 18px;
+  }
+  .ocr-loading.show { display: flex; }
+  .ocr-loading p { color: #eee; font-size: 14px; text-align: center; padding: 0 30px; }
+  .ocr-spinner {
+    width: 52px; height: 52px; border-radius: 50%;
+    border: 4px solid rgba(255,255,255,0.15); border-top-color: var(--green);
+    animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
   /* Pill flotante con total */
   .cart-pill {
     position: absolute; z-index: 4; bottom: 16px; right: 16px;
@@ -347,6 +365,11 @@
   .modal-handle { width: 44px; height: 5px; background: var(--gray2); border-radius: 3px; margin: 0 auto 16px; }
   .modal h2 { font-family: 'Bebas Neue', sans-serif; font-size: 30px; letter-spacing: 1px; margin-bottom: 4px; }
   .modal .modal-sub { font-size: 13px; color: var(--muted); margin-bottom: 16px; }
+  .modal-foto {
+    display: none; width: 100%; max-height: 150px; object-fit: cover;
+    border-radius: 14px; margin-bottom: 14px; border: 1px solid var(--gray2);
+  }
+  .modal-foto.show { display: block; }
   .code-chip {
     display: none; align-items: center; gap: 8px; background: var(--green-soft);
     border: 1px solid var(--green); border-radius: 12px; padding: 9px 13px;
@@ -417,6 +440,12 @@
         <div class="scan-feedback"><p id="scan-text">Buscando código…</p></div>
       </div>
 
+      <!-- Capa de carga mientras corre el OCR del precio -->
+      <div class="ocr-loading" id="ocr-loading">
+        <div class="ocr-spinner"></div>
+        <p id="ocr-loading-text">Leyendo la etiqueta…</p>
+      </div>
+
       <!-- Pill flotante: items + total, lleva al carrito -->
       <div class="cart-pill" onclick="irA('screen-cart')">
         <span>🛒</span>
@@ -425,9 +454,11 @@
       </div>
     </div>
     <div class="bottom-bar">
-      <button class="btn-green" onclick="escanearDemo()">📦 Escanear demo</button>
-      <button class="btn-outline" onclick="abrirModalManual(null)">✏️ Agregar a mano</button>
+      <button class="btn-green" onclick="capturarGondola()">🏷️ Modo góndola (leer precio)</button>
+      <button class="btn-outline" onclick="escanearDemo()">📦 Escanear demo</button>
       <button class="btn-dark" onclick="irA('screen-cart')">🛒 Ver carrito y terminar</button>
+      <!-- input oculto: abre la cámara del celular para sacar la foto de la etiqueta -->
+      <input type="file" id="gondola-input" accept="image/*" capture="environment" style="display:none" onchange="procesarFotoGondola(event)">
     </div>
   </div>
 
@@ -504,12 +535,15 @@
     </div>
   </div>
 
-  <!-- ===================== MODAL: INGRESO MANUAL ===================== -->
+  <!-- ===================== MODAL: INGRESO / CONFIRMACIÓN ===================== -->
   <div class="modal-overlay" id="modal-manual">
     <div class="modal">
       <div class="modal-handle"></div>
-      <h2>AGREGAR PRODUCTO</h2>
-      <p class="modal-sub">Escribí el nombre y el precio del producto.</p>
+      <h2 id="modal-title">AGREGAR PRODUCTO</h2>
+      <p class="modal-sub" id="modal-sub">Escribí el nombre y el precio del producto.</p>
+
+      <!-- Foto de la etiqueta capturada en Modo góndola -->
+      <img id="modal-foto" class="modal-foto" alt="Etiqueta capturada">
 
       <div class="code-chip" id="code-chip">🔖 Código escaneado: <span id="code-chip-val"></span></div>
 
@@ -519,7 +553,7 @@
       </div>
       <div class="field">
         <label for="manual-price">Precio ($)</label>
-        <input type="number" id="manual-price" inputmode="decimal" placeholder="Ej: 950" min="0">
+        <input type="number" id="manual-price" inputmode="numeric" placeholder="Ej: 950" min="0" step="1">
       </div>
 
       <div class="modal-actions">
@@ -559,6 +593,15 @@ let quaggaActivo = false;
 let ultimoCodigo = '';     // anti-rebote: evita sumar el mismo código repetido
 let ultimoCodigoTiempo = 0;
 let codigoPendiente = null; // código real desconocido a precargar en el modal
+let buscandoOnline = false; // evita búsquedas online superpuestas
+
+/* "Memoria" de productos: lo que cargaste una vez queda guardado por su código.
+   Estructura: { "7790...": { nombre, precio, emoji } } */
+let memoria = {};
+
+/* ¿Buscamos el nombre en internet (Open Food Facts)? Si lo ponés en false,
+   la app funciona 100% offline igual (demo + carga manual + memoria local). */
+const USAR_INTERNET = true;
 
 /* =====================================================================
    PERSISTENCIA (localStorage, con try/catch por si no está disponible)
@@ -571,6 +614,22 @@ function cargarCarrito() {
     const d = localStorage.getItem('pagorapido_carrito');
     if (d) carrito = JSON.parse(d) || [];
   } catch(e) { carrito = []; }
+}
+/* La app "aprende": guarda cada producto cargado para reconocerlo la próxima vez */
+function guardarMemoria() {
+  try { localStorage.setItem('pagorapido_memoria', JSON.stringify(memoria)); } catch(e) {}
+}
+function cargarMemoria() {
+  try {
+    const d = localStorage.getItem('pagorapido_memoria');
+    if (d) memoria = JSON.parse(d) || {};
+  } catch(e) { memoria = {}; }
+}
+/* Aprende un producto por su código (solo si el código es un código de barras real) */
+function recordarProducto(code, prod) {
+  if (!code || code.indexOf('manual-') === 0) return;
+  memoria[code] = { nombre: prod.nombre, precio: prod.precio, emoji: prod.emoji || '🛒' };
+  guardarMemoria();
 }
 
 /* =====================================================================
@@ -643,6 +702,11 @@ function mostrarErrorCamara() {
 
 /* Maneja una detección real de QuaggaJS */
 function onCodigoDetectado(result) {
+  // Si hay un modal abierto o estamos leyendo una etiqueta, no interrumpimos
+  if (document.getElementById('modal-manual').classList.contains('show')) return;
+  if (document.getElementById('ocr-loading').classList.contains('show')) return;
+  if (buscandoOnline) return;
+
   const code = result && result.codeResult && result.codeResult.code;
   if (!code) return;
 
@@ -655,17 +719,219 @@ function onCodigoDetectado(result) {
   procesarCodigo(code);
 }
 
-/* Busca el código en la base demo. Si existe lo suma; si no, abre el modal manual. */
-function procesarCodigo(code) {
-  const prod = PRODUCTOS.find(p => p.code === code);
-  if (prod) {
-    agregarAlCarrito(prod);
-    feedbackExito(prod);
-  } else {
-    // Código desconocido → modal de carga manual con el código precargado
-    setFeedback('Código nuevo: cargalo a mano 👇', 'warn');
-    abrirModalManual(code);
+/* Decide qué hacer con un código escaneado, en este orden:
+   1) ¿Ya lo conozco (memoria local)?  → lo sumo al instante
+   2) ¿Está en la base demo?            → lo sumo
+   3) ¿Internet sabe el nombre?         → abro modal con el nombre ya escrito
+   4) Si nada funciona                  → modal manual en blanco                     */
+async function procesarCodigo(code) {
+  // 1) Memoria: productos que ya cargaste alguna vez (¡reconocimiento instantáneo!)
+  if (memoria[code]) {
+    const p = { code, ...memoria[code] };
+    agregarAlCarrito(p);
+    feedbackExito(p);
+    return;
   }
+
+  // 2) Base demo
+  const demo = PRODUCTOS.find(p => p.code === code);
+  if (demo) {
+    agregarAlCarrito(demo);
+    feedbackExito(demo);
+    return;
+  }
+
+  // 3) Internet (Open Food Facts) para traer el nombre automáticamente
+  if (USAR_INTERNET) {
+    setFeedback('🔎 Buscando producto en internet…', '');
+    const nombre = await buscarNombreOnline(code);
+    if (nombre) {
+      // Encontró el nombre → solo falta el precio
+      setFeedback('✅ ' + nombre + ' — poné el precio', 'success');
+      abrirModalManual(code, nombre);
+      return;
+    }
+  }
+
+  // 4) No se encontró en ningún lado → carga manual completa
+  setFeedback('Producto nuevo: cargalo a mano 👇', 'warn');
+  abrirModalManual(code, '');
+}
+
+/* Consulta Open Food Facts. Devuelve el nombre del producto o null si no lo encuentra.
+   Es gratis, no necesita clave y funciona desde el navegador. */
+async function buscarNombreOnline(code) {
+  if (buscandoOnline) return null;
+  buscandoOnline = true;
+  try {
+    const url = 'https://world.openfoodfacts.org/api/v2/product/' + encodeURIComponent(code)
+              + '.json?fields=product_name,product_name_es,brands,generic_name';
+    // Cortamos la espera a 6 segundos por si la red está lenta
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 6000);
+    const resp = await fetch(url, { signal: ctrl.signal });
+    clearTimeout(t);
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    if (data && data.status === 1 && data.product) {
+      const p = data.product;
+      const nombre = (p.product_name_es || p.product_name || p.generic_name || '').trim();
+      const marca = (p.brands || '').split(',')[0].trim();
+      if (nombre) return marca && nombre.toLowerCase().indexOf(marca.toLowerCase()) === -1
+                          ? (nombre + ' ' + marca) : nombre;
+      if (marca) return marca;
+    }
+    return null;
+  } catch (e) {
+    // Sin internet o con error: no pasa nada, seguimos con carga manual
+    return null;
+  } finally {
+    buscandoOnline = false;
+  }
+}
+
+/* =====================================================================
+   MODO GÓNDOLA: sacar foto a la etiqueta → leer código + precio → confirmar
+   ===================================================================== */
+
+/* Botón "Modo góndola": abre la cámara del celular para sacar la foto */
+function capturarGondola() {
+  const input = document.getElementById('gondola-input');
+  input.value = ''; // permite volver a elegir la misma foto
+  input.click();
+}
+
+/* Procesa la foto: lee el código de barras y el precio, y abre el modal de confirmación */
+async function procesarFotoGondola(event) {
+  const file = event.target.files && event.target.files[0];
+  if (!file) return;
+
+  // Liberamos la cámara en vivo mientras procesamos la foto (evita conflictos)
+  const eraActivo = quaggaActivo;
+  detenerQuagga();
+
+  mostrarOCR(true, 'Leyendo la etiqueta…');
+
+  try {
+    const dataUrl = await leerArchivoComoDataURL(file);
+
+    // 1) Intentamos leer el código de barras de la foto
+    let code = null;
+    try { code = await decodificarCodigoDeImagen(dataUrl); } catch (e) { code = null; }
+
+    // 2) Si ese código ya lo conocemos, ¡listo! Lo sumamos sin preguntar nada
+    if (code && memoria[code]) {
+      mostrarOCR(false);
+      const p = { code, ...memoria[code] };
+      agregarAlCarrito(p);
+      feedbackExito(p);
+      return;
+    }
+    const demo = code && PRODUCTOS.find(p => p.code === code);
+    if (demo) {
+      mostrarOCR(false);
+      agregarAlCarrito(demo);
+      feedbackExito(demo);
+      return;
+    }
+
+    // 3) Leemos el PRECIO de la etiqueta con OCR
+    mostrarOCR(true, 'Buscando el precio…');
+    const precio = await leerPrecioOCR(dataUrl);
+
+    // 4) Buscamos el nombre en internet (si hay código y conexión)
+    let nombre = '';
+    if (code && USAR_INTERNET) {
+      mostrarOCR(true, 'Buscando el nombre…');
+      nombre = (await buscarNombreOnline(code)) || '';
+    }
+
+    // 5) Abrimos el modal con todo lo que pudimos leer, para que Vito confirme
+    mostrarOCR(false);
+    abrirModalManual(code, nombre, {
+      precio: precio,
+      imagen: dataUrl,
+      titulo: 'CONFIRMÁ EL PRECIO',
+      sub: precio != null
+        ? 'Leímos $' + precio.toLocaleString('es-AR') + '. Revisalo y corregilo si hace falta.'
+        : 'No pudimos leer el precio. Escribilo mirando la góndola.'
+    });
+  } catch (e) {
+    console.warn('Error modo góndola:', e);
+    mostrarOCR(false);
+    abrirModalManual(null, '', { titulo: 'AGREGAR PRODUCTO', sub: 'No se pudo leer la foto. Cargalo a mano.' });
+  } finally {
+    // Reactivamos el escáner en vivo si estaba andando y seguimos en el scanner
+    if (eraActivo && document.getElementById('screen-scanner').classList.contains('active')) {
+      setTimeout(iniciarQuagga, 400);
+    }
+  }
+}
+
+/* Lee un File y lo devuelve como data URL (base64) */
+function leerArchivoComoDataURL(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = reject;
+    r.readAsDataURL(file);
+  });
+}
+
+/* Decodifica un código de barras a partir de una imagen fija (QuaggaJS) */
+function decodificarCodigoDeImagen(dataUrl) {
+  return new Promise((resolve) => {
+    if (typeof Quagga === 'undefined') { resolve(null); return; }
+    Quagga.decodeSingle({
+      src: dataUrl,
+      numOfWorkers: 0,            // obligatorio para decodeSingle
+      locate: true,
+      inputStream: { size: 1600 },
+      decoder: { readers: ['ean_reader', 'ean_8_reader', 'upc_reader', 'upc_e_reader', 'code_128_reader', 'code_39_reader'] }
+    }, function(result) {
+      resolve(result && result.codeResult ? result.codeResult.code : null);
+    });
+  });
+}
+
+/* Corre OCR sobre la foto y devuelve el precio más probable (entero) o null.
+   En Argentina los precios no tienen centavos, así que buscamos números enteros. */
+async function leerPrecioOCR(dataUrl) {
+  if (typeof Tesseract === 'undefined') return null;
+  try {
+    const { data } = await Tesseract.recognize(dataUrl, 'eng', {
+      // Solo nos interesan dígitos y separadores de miles → mucha más precisión
+      tessedit_char_whitelist: '0123456789.$ '
+    });
+    const palabras = (data && data.words) ? data.words : [];
+    const candidatos = [];
+
+    palabras.forEach(w => {
+      // Limpiamos: dejamos solo dígitos (el '.' es separador de miles en AR)
+      const limpio = (w.text || '').replace(/[^\d]/g, '');
+      if (!limpio) return;
+      const valor = parseInt(limpio, 10);
+      // Precio plausible: entre $10 y $9.999.999
+      if (isNaN(valor) || valor < 10 || valor > 9999999) return;
+      const alto = (w.bbox && w.bbox.y1 != null) ? (w.bbox.y1 - w.bbox.y0) : 0;
+      candidatos.push({ valor, alto, conf: w.confidence || 0 });
+    });
+
+    if (candidatos.length === 0) return null;
+    // El precio principal suele ser el número MÁS GRANDE de la etiqueta (mayor altura)
+    candidatos.sort((a, b) => (b.alto - a.alto) || (b.conf - a.conf));
+    return candidatos[0].valor;
+  } catch (e) {
+    console.warn('OCR error:', e);
+    return null;
+  }
+}
+
+/* Muestra / oculta la capa de carga del OCR */
+function mostrarOCR(mostrar, texto) {
+  const el = document.getElementById('ocr-loading');
+  if (texto) document.getElementById('ocr-loading-text').textContent = texto;
+  if (mostrar) el.classList.add('show'); else el.classList.remove('show');
 }
 
 /* =====================================================================
@@ -750,10 +1016,13 @@ function renderCarrito() {
 }
 
 /* =====================================================================
-   MODAL DE INGRESO MANUAL
+   MODAL DE INGRESO / CONFIRMACIÓN
+   opts = { precio, imagen, titulo, sub }  (todos opcionales)
    ===================================================================== */
-function abrirModalManual(code) {
+function abrirModalManual(code, nombrePrecargado, opts) {
+  opts = opts || {};
   codigoPendiente = code || null;
+
   const chip = document.getElementById('code-chip');
   if (code) {
     document.getElementById('code-chip-val').textContent = code;
@@ -761,14 +1030,31 @@ function abrirModalManual(code) {
   } else {
     chip.classList.remove('show');
   }
-  document.getElementById('manual-name').value = '';
-  document.getElementById('manual-price').value = '';
+
+  // Foto de la etiqueta (Modo góndola)
+  const foto = document.getElementById('modal-foto');
+  if (opts.imagen) { foto.src = opts.imagen; foto.classList.add('show'); }
+  else { foto.removeAttribute('src'); foto.classList.remove('show'); }
+
+  // Título y subtítulo dinámicos
+  document.getElementById('modal-title').textContent = opts.titulo || 'AGREGAR PRODUCTO';
+  document.getElementById('modal-sub').textContent = opts.sub || 'Escribí el nombre y el precio del producto.';
+
+  const nombre = nombrePrecargado || '';
+  document.getElementById('manual-name').value = nombre;
+  document.getElementById('manual-price').value = (opts.precio != null && !isNaN(opts.precio)) ? opts.precio : '';
   document.getElementById('modal-manual').classList.add('show');
-  setTimeout(() => document.getElementById('manual-name').focus(), 250);
+
+  // Enfocamos el primer campo que falte completar
+  let foco = 'manual-name';
+  if (nombre && !document.getElementById('manual-price').value) foco = 'manual-price';
+  setTimeout(() => { try { document.getElementById(foco).focus(); } catch(e){} }, 250);
 }
 
 function cerrarModal() {
   document.getElementById('modal-manual').classList.remove('show');
+  const foto = document.getElementById('modal-foto');
+  foto.removeAttribute('src'); foto.classList.remove('show');
   codigoPendiente = null;
 }
 
@@ -780,6 +1066,7 @@ function guardarManual() {
 
   const prod = { code: codigoPendiente || 'manual-' + Date.now(), nombre, precio, emoji: '🛒' };
   agregarAlCarrito(prod);
+  recordarProducto(codigoPendiente, prod); // ← la app aprende: la próxima vez lo reconoce solo
   feedbackExito(prod);
   cerrarModal();
 }
@@ -893,6 +1180,7 @@ function escapeHtml(s) {
 
 /* ---------- ARRANQUE ---------- */
 cargarCarrito();
+cargarMemoria();
 actualizarPill();
 </script>
 </body>
